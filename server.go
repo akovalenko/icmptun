@@ -2,20 +2,18 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
 
-	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
 )
 
-type clientState struct {
-	mu    sync.Mutex
-	addr  net.Addr
-	id    int
-	known bool
+type clientInfo struct {
+	addr net.Addr
+	id   uint16
 }
 
 func runServer(ctx context.Context, cfg Config) error {
@@ -25,30 +23,47 @@ func runServer(ctx context.Context, cfg Config) error {
 	}
 	slog.Info("TUN interface opened", "name", tun.Name())
 
-	conn, err := icmp.ListenPacket("ip4:icmp", "0.0.0.0")
+	rawConn, err := net.ListenPacket("ip4:icmp", "0.0.0.0")
 	if err != nil {
 		tun.Close()
 		return err
+	}
+
+	if cfg.BufSize > 0 {
+		if c, ok := rawConn.(*net.IPConn); ok {
+			c.SetReadBuffer(cfg.BufSize)
+			c.SetWriteBuffer(cfg.BufSize)
+			slog.Info("socket buffers set", "size", cfg.BufSize)
+		}
+	}
+
+	// ipv4.PacketConn strips IP header on reads and provides kernel-level ICMP filtering
+	p4 := ipv4.NewPacketConn(rawConn)
+	var f ipv4.ICMPFilter
+	f.SetAll(true)
+	f.Accept(ipv4.ICMPTypeEcho)
+	if err := p4.SetICMPFilter(&f); err != nil {
+		slog.Warn("set ICMP filter", "err", err)
 	}
 
 	var filterIP net.IP
 	if cfg.ClientAddr != "" {
 		filterIP = net.ParseIP(cfg.ClientAddr)
 		if filterIP == nil {
-			conn.Close()
+			rawConn.Close()
 			tun.Close()
 			return net.InvalidAddrError("invalid client address: " + cfg.ClientAddr)
 		}
 		slog.Info("filtering by client IP", "addr", cfg.ClientAddr)
 	}
 
-	var cs clientState
+	var client atomic.Pointer[clientInfo]
 	var seq atomic.Uint32
 	var wg sync.WaitGroup
 
 	go func() {
 		<-ctx.Done()
-		conn.Close()
+		rawConn.Close()
 		tun.Close()
 	}()
 
@@ -56,9 +71,9 @@ func runServer(ctx context.Context, cfg Config) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, cfg.MTU+100)
+		buf := make([]byte, icmpHeaderLen+cfg.MTU+100)
 		for {
-			n, peer, err := conn.ReadFrom(buf)
+			n, _, peer, err := p4.ReadFrom(buf)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -66,13 +81,7 @@ func runServer(ctx context.Context, cfg Config) error {
 				slog.Error("icmp read", "err", err)
 				return
 			}
-
-			msg, err := icmp.ParseMessage(1, buf[:n])
-			if err != nil {
-				slog.Debug("parse icmp", "err", err)
-				continue
-			}
-			if msg.Type != ipv4.ICMPTypeEcho {
+			if n < icmpHeaderLen || buf[0] != 8 {
 				continue
 			}
 
@@ -89,32 +98,24 @@ func runServer(ctx context.Context, cfg Config) error {
 				}
 			}
 
-			echo, ok := msg.Body.(*icmp.Echo)
-			if !ok {
-				continue
-			}
+			id := binary.BigEndian.Uint16(buf[4:6])
+			client.Store(&clientInfo{addr: peer, id: id})
 
-			cs.mu.Lock()
-			cs.addr = peer
-			cs.id = echo.ID
-			cs.known = true
-			cs.mu.Unlock()
-
-			if len(echo.Data) > 0 {
-				if _, err := tun.Write(echo.Data); err != nil && ctx.Err() == nil {
+			if n > icmpHeaderLen {
+				if _, err := tun.Write(buf[icmpHeaderLen:n]); err != nil && ctx.Err() == nil {
 					slog.Error("tun write", "err", err)
 				}
 			}
 		}
 	}()
 
-	// TUN → ICMP
+	// TUN → ICMP: read TUN data into buf[8:], fill header, send
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, cfg.MTU)
+		buf := make([]byte, icmpHeaderLen+cfg.MTU)
 		for {
-			n, err := tun.Read(buf)
+			n, err := tun.Read(buf[icmpHeaderLen:])
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -123,26 +124,13 @@ func runServer(ctx context.Context, cfg Config) error {
 				return
 			}
 
-			cs.mu.Lock()
-			if !cs.known {
-				cs.mu.Unlock()
+			info := client.Load()
+			if info == nil {
 				continue
 			}
-			addr := cs.addr
-			id := cs.id
-			cs.mu.Unlock()
 
-			s := int(seq.Add(1) & 0xffff)
-			msg := icmp.Message{
-				Type: ipv4.ICMPTypeEchoReply,
-				Body: &icmp.Echo{ID: id, Seq: s, Data: buf[:n]},
-			}
-			b, err := msg.Marshal(nil)
-			if err != nil {
-				slog.Error("marshal echo reply", "err", err)
-				continue
-			}
-			if _, err := conn.WriteTo(b, addr); err != nil && ctx.Err() == nil {
+			total := marshalEcho(buf, 0, info.id, uint16(seq.Add(1)), n)
+			if _, err := rawConn.WriteTo(buf[:total], info.addr); err != nil && ctx.Err() == nil {
 				slog.Error("send echo reply", "err", err)
 			}
 		}

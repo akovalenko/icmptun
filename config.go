@@ -14,6 +14,7 @@ type Config struct {
 	TUNName    string `json:"tun_name"`
 	TUNPersist *bool  `json:"tun_persist"`
 	MTU        int    `json:"mtu"`
+	BufSize    int    `json:"buf_size"`
 	Keepalive  int    `json:"keepalive"`
 }
 
@@ -32,6 +33,7 @@ var (
 	flagTUNName    = flag.String("tun-name", "", "TUN interface name")
 	flagTUNPersist = flag.Bool("tun-persist", true, "make TUN interface persistent")
 	flagMTU        = flag.Int("mtu", 0, "inner MTU")
+	flagBufSize    = flag.Int("buf-size", 0, "ICMP socket buffer size in bytes (read and write)")
 	flagKeepalive  = flag.Int("keepalive", 0, "keepalive interval in seconds (client mode)")
 )
 
@@ -68,6 +70,9 @@ func mergeFlags(cfg *Config) {
 	}
 	if set["mtu"] {
 		cfg.MTU = *flagMTU
+	}
+	if set["buf-size"] {
+		cfg.BufSize = *flagBufSize
 	}
 	if set["keepalive"] {
 		cfg.Keepalive = *flagKeepalive

@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"golang.org/x/net/icmp"
-	"golang.org/x/net/ipv4"
 )
 
 func runClient(ctx context.Context, cfg Config) error {
@@ -41,26 +40,13 @@ func runClient(ctx context.Context, cfg Config) error {
 		tun.Close()
 	}()
 
-	sendEcho := func(data []byte) {
-		s := int(seq.Add(1) & 0xffff)
-		msg := icmp.Message{
-			Type: ipv4.ICMPTypeEcho,
-			Body: &icmp.Echo{Seq: s, Data: data},
-		}
-		b, err := msg.Marshal(nil)
-		if err != nil {
-			slog.Error("marshal echo request", "err", err)
-			return
-		}
-		if _, err := conn.WriteTo(b, serverAddr); err != nil && ctx.Err() == nil {
-			slog.Error("send echo request", "err", err)
-		}
-	}
+	nextSeq := func() uint16 { return uint16(seq.Add(1)) }
 
 	// Keepalive
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		buf := make([]byte, icmpHeaderLen)
 		ticker := time.NewTicker(time.Duration(cfg.Keepalive) * time.Second)
 		defer ticker.Stop()
 		for {
@@ -68,18 +54,21 @@ func runClient(ctx context.Context, cfg Config) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				sendEcho(nil)
+				n := marshalEcho(buf, 8, 0, nextSeq(), 0)
+				if _, err := conn.WriteTo(buf[:n], serverAddr); err != nil && ctx.Err() == nil {
+					slog.Error("send keepalive", "err", err)
+				}
 			}
 		}
 	}()
 
-	// TUN → ICMP
+	// TUN → ICMP: read TUN data directly into buf[8:], fill header, send
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, cfg.MTU)
+		buf := make([]byte, icmpHeaderLen+cfg.MTU)
 		for {
-			n, err := tun.Read(buf)
+			n, err := tun.Read(buf[icmpHeaderLen:])
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -87,15 +76,18 @@ func runClient(ctx context.Context, cfg Config) error {
 				slog.Error("tun read", "err", err)
 				return
 			}
-			sendEcho(buf[:n])
+			total := marshalEcho(buf, 8, 0, nextSeq(), n)
+			if _, err := conn.WriteTo(buf[:total], serverAddr); err != nil && ctx.Err() == nil {
+				slog.Error("send echo request", "err", err)
+			}
 		}
 	}()
 
-	// ICMP → TUN
+	// ICMP → TUN: parse header manually, write data slice directly to TUN
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, cfg.MTU+100)
+		buf := make([]byte, icmpHeaderLen+cfg.MTU+100)
 		for {
 			n, _, err := conn.ReadFrom(buf)
 			if err != nil {
@@ -105,19 +97,10 @@ func runClient(ctx context.Context, cfg Config) error {
 				slog.Error("icmp read", "err", err)
 				return
 			}
-			msg, err := icmp.ParseMessage(1, buf[:n])
-			if err != nil {
-				slog.Debug("parse icmp", "err", err)
+			if n <= icmpHeaderLen || buf[0] != 0 {
 				continue
 			}
-			if msg.Type != ipv4.ICMPTypeEchoReply {
-				continue
-			}
-			echo, ok := msg.Body.(*icmp.Echo)
-			if !ok || len(echo.Data) == 0 {
-				continue
-			}
-			if _, err := tun.Write(echo.Data); err != nil && ctx.Err() == nil {
+			if _, err := tun.Write(buf[icmpHeaderLen:n]); err != nil && ctx.Err() == nil {
 				slog.Error("tun write", "err", err)
 			}
 		}
