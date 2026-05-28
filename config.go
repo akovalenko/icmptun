@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 )
 
@@ -97,8 +98,17 @@ func validate(cfg Config) error {
 		if cfg.ServerAddr == "" {
 			return fmt.Errorf("server-addr is required in client mode")
 		}
+		if net.ParseIP(cfg.ServerAddr) == nil {
+			return fmt.Errorf("invalid server-addr: %q", cfg.ServerAddr)
+		}
+		if cfg.Keepalive <= 0 {
+			return fmt.Errorf("keepalive must be positive, got %d", cfg.Keepalive)
+		}
 	case "server":
-		// client-addr is optional
+		// client-addr is optional, but must be a valid IP if set
+		if cfg.ClientAddr != "" && net.ParseIP(cfg.ClientAddr) == nil {
+			return fmt.Errorf("invalid client-addr: %q", cfg.ClientAddr)
+		}
 	default:
 		return fmt.Errorf("mode must be 'client' or 'server', got %q", cfg.Mode)
 	}

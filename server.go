@@ -3,12 +3,13 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"log/slog"
 	"net"
-	"sync"
 	"sync/atomic"
 
 	"golang.org/x/net/ipv4"
+	"golang.org/x/sync/errgroup"
 )
 
 type clientInfo struct {
@@ -46,40 +47,36 @@ func runServer(ctx context.Context, cfg Config) error {
 		slog.Warn("set ICMP filter", "err", err)
 	}
 
+	// Validated in validate(), so ParseIP cannot fail here.
 	var filterIP net.IP
 	if cfg.ClientAddr != "" {
 		filterIP = net.ParseIP(cfg.ClientAddr)
-		if filterIP == nil {
-			rawConn.Close()
-			tun.Close()
-			return net.InvalidAddrError("invalid client address: " + cfg.ClientAddr)
-		}
 		slog.Info("filtering by client IP", "addr", cfg.ClientAddr)
 	}
 
 	var client atomic.Pointer[clientInfo]
 	var seq atomic.Uint32
-	var wg sync.WaitGroup
 
-	go func() {
+	g, ctx := errgroup.WithContext(ctx)
+
+	// Close conn+tun on shutdown to unblock the read loops below.
+	g.Go(func() error {
 		<-ctx.Done()
 		rawConn.Close()
 		tun.Close()
-	}()
+		return nil
+	})
 
 	// ICMP → TUN
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	g.Go(func() error {
 		buf := make([]byte, icmpHeaderLen+cfg.MTU+100)
 		for {
 			n, _, peer, err := p4.ReadFrom(buf)
 			if err != nil {
 				if ctx.Err() != nil {
-					return
+					return nil
 				}
-				slog.Error("icmp read", "err", err)
-				return
+				return fmt.Errorf("icmp read: %w", err)
 			}
 			if n < icmpHeaderLen || buf[0] != 8 {
 				continue
@@ -107,21 +104,18 @@ func runServer(ctx context.Context, cfg Config) error {
 				}
 			}
 		}
-	}()
+	})
 
-	// TUN → ICMP: read TUN data into buf[8:], fill header, send
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	// TUN → ICMP: read TUN data into buf[8:], fill header, send.
+	g.Go(func() error {
 		buf := make([]byte, icmpHeaderLen+cfg.MTU)
 		for {
 			n, err := tun.Read(buf[icmpHeaderLen:])
 			if err != nil {
 				if ctx.Err() != nil {
-					return
+					return nil
 				}
-				slog.Error("tun read", "err", err)
-				return
+				return fmt.Errorf("tun read: %w", err)
 			}
 
 			info := client.Load()
@@ -134,8 +128,7 @@ func runServer(ctx context.Context, cfg Config) error {
 				slog.Error("send echo reply", "err", err)
 			}
 		}
-	}()
+	})
 
-	wg.Wait()
-	return nil
+	return g.Wait()
 }
