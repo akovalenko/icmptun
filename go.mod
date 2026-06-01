@@ -1,4 +1,4 @@
-module icmptun
+module github.com/akovalenko/icmptun
 
 go 1.26.3
 
